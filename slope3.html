@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Slope - Green & Black Edition</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #000;
+            font-family: 'Courier New', Courier, monospace;
+        }
+        #score-container {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: #0f0;
+            font-size: 24px;
+            text-shadow: 0 0 5px #0f0;
+            pointer-events: none;
+            z-index: 10;
+        }
+        #game-over {
+            display: none;
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: #0f0;
+            text-align: center;
+            background: rgba(0, 20, 0, 0.9);
+            padding: 40px;
+            border: 2px solid #0f0;
+            box-shadow: 0 0 20px #0f0;
+            z-index: 20;
+        }
+        button {
+            background: #000;
+            color: #0f0;
+            border: 1px solid #0f0;
+            padding: 10px 20px;
+            font-size: 18px;
+            cursor: pointer;
+            margin-top: 20px;
+            font-family: inherit;
+            text-transform: uppercase;
+        }
+        button:hover {
+            background: #0f0;
+            color: #000;
+        }
+        canvas {
+            display: block;
+        }
+    </style>
+    <!-- Import Three.js via CDN -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+</head>
+<body>
+
+    <div id="score-container">SCORE: <span id="score">0</span></div>
+
+    <div id="game-over">
+        <h1 style="font-size: 48px; margin: 0 0 10px 0;">GAME OVER</h1>
+        <p>Your Score: <span id="final-score">0</span></p>
+        <button onclick="resetGame()">Try Again</button>
+    </div>
+
+    <script>
+        // --- GAME CONSTANTS ---
+        const SCENE_COLOR = 0x000000;
+        const FOG_COLOR = 0x000000;
+        const NEON_GREEN = 0x00FF00;
+        const OBSTACLE_RED = 0xFF0000; // Red for obstacles
+        
+        const PLAYER_RADIUS = 0.5;
+        const GRAVITY = 0.015;
+        const MAX_SPEED = 0.8;
+        const ACCELERATION = 0.01;
+        const LATERAL_SPEED = 0.15;
+        
+        // --- THREE.JS SETUP ---
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(SCENE_COLOR);
+        scene.fog = new THREE.FogExp2(FOG_COLOR, 0.035); // Fog to hide the endless generation
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+        
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        // --- LIGHTING ---
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
+        scene.add(ambientLight);
+        
+        const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+        dirLight.position.set(10, 20, 10);
+        scene.add(dirLight);
+
+        // --- TEXTURES ---
+        // Create a programmatic grid texture for that "Slope" wireframe look
+        function createGridTexture(color) {
+            const canvas = document.createElement('canvas');
+            canvas.width = 64;
+            canvas.height = 64;
+            const context = canvas.getContext('2d');
+            context.fillStyle = '#000000'; // Black background
+            context.fillRect(0, 0, 64, 64);
+            context.strokeStyle = color; // Green lines
+            context.lineWidth = 2;
+            context.strokeRect(0, 0, 64, 64); // Border
+            
+            const texture = new THREE.CanvasTexture(canvas);
+            texture.wrapS = THREE.RepeatWrapping;
+            texture.wrapT = THREE.RepeatWrapping;
+            return texture;
+        }
+
+        const greenMaterial = new THREE.MeshStandardMaterial({ 
+            map: createGridTexture('#00FF00'),
+            color: NEON_GREEN,
+            emissive: 0x004400,
+            roughness: 0.1,
+            metalness: 0.1
+        });
+        
+        const redMaterial = new THREE.MeshStandardMaterial({ 
+            color: OBSTACLE_RED,
+            emissive: 0x440000,
+            wireframe: false
+        });
+
+        // --- PLAYER (THE BALL) ---
+        const geometry = new THREE.SphereGeometry(PLAYER_RADIUS, 32, 32);
+        const playerMaterial = new THREE.MeshStandardMaterial({ 
+            color: NEON_GREEN, 
+            wireframe: true,
+            emissive: NEON_GREEN
+        });
+        const player = new THREE.Mesh(geometry, playerMaterial);
+        scene.add(player);
+
+        // --- GAME STATE VARIABLES ---
+        let platforms = [];
+        let score = 0;
+        let isGameOver = false;
+        let frameId;
+        let lastZ = 0; // Tracks where to spawn the next platform
+
+        // Physics variables
+        let velocity = new THREE.Vector3(0, 0, 0);
+        let onGround = false;
+
+        // --- CONTROLS ---
+        const keys = {
+            forward: false,
+            backward: false,
+            left: false,
+            right: false,
+            jump: false
+        };
+
+        window.addEventListener('keydown', (e) => {
+            const key = e.key.toLowerCase();
+            if (key === 'w' || key === 'arrowup') keys.forward = true;
+            if (key === 's' || key === 'arrowdown') keys.backward = true;
+            if (key === 'a' || key === 'arrowleft') keys.left = true;
+            if (key === 'd' || key === 'arrowright') keys.right = true;
+            if (key === ' ') keys.jump = true;
+        });
+
+        window.addEventListener('keyup', (e) => {
+            const key = e.key.toLowerCase();
+            if (key === 'w' || key === 'arrowup') keys.forward = false;
+            if (key === 's' || key === 'arrowdown') keys.backward = false;
+            if (key === 'a' || key === 'arrowleft') keys.left = false;
+            if (key === 'd' || key === 'arrowright') keys.right = false;
+            if (key === ' ') keys.jump = false;
+        });
+
+        // --- PLATFORM GENERATION ---
+        function createPlatform(x, y, z, width, length, isTrap = false) {
+            const h = 1; // Platform thickness
+            const geo = new THREE.BoxGeometry(width, h, length);
+            
+            // Adjust texture repeat based on size
+            const mat = isTrap ? redMaterial : greenMaterial.clone();
+            if (!isTrap) {
+                mat.map.repeat.set(width / 2, length / 2);
+            }
+
+            const mesh = new THREE.Mesh(geo, mat);
+            mesh.position.set(x, y - h/2, z); // Center the top surface at y
+            
+            // Bounding box for collision
+            mesh.geometry.computeBoundingBox();
+            mesh.userData = { 
+                box: new THREE.Box3(),
+                isTrap: isTrap 
+            };
+            
+            scene.add(mesh);
+            platforms.push(mesh);
+            return mesh;
+        }
+
+        function generateSection() {
+            // Logic to endlessly generate path ahead
+            const zGap = 2; // Small gap between platforms
+            
+            // Remove old platforms behind the player to save memory
+            while (platforms.length > 0 && platforms[0].position.z > player.position.z + 20) {
+                scene.remove(platforms[0]);
+                platforms.shift();
+            }
+
+            // Add new platforms if we are running out
+            if (platforms.length < 20) {
+                const lastPlatform = platforms[platforms.length - 1];
+                let nextX = lastPlatform ? lastPlatform.position.x : 0;
+                let nextY = lastPlatform ? lastPlatform.position.y + 0.5 : 0; // Slope downwards (visuals inverted in camera)
+                // Actually, for a downward slope, we usually decrease Y or move camera. 
+                // Let's keep Y mostly flat but tilt the camera or make steps go down.
+                // Standard slope: Steps go down.
+                
+                nextY = lastPlatform ? lastPlatform.position.y - 1 : -2; 
+                let nextZ = lastPlatform ? lastPlatform.position.z - (lastPlatform.geometry.parameters.depth/2) - 5 : -10;
+
+                // Randomize next platform
+                const width = Math.random() * 4 + 4; // Width 4 to 8
+                const length = Math.random() * 20 + 20; // Length 20 to 40
+                
+                // Randomly shift X
+                const xShift = (Math.random() - 0.5) * 10;
+                // Clamp X so it doesn't go too far off center
+                if (nextX + xShift > 15) nextX = 15;
+                else if (nextX + xShift < -15) nextX = -15;
+                else nextX += xShift;
+
+                createPlatform(nextX, nextY, nextZ, width, length);
+
+                // Add random red obstacle on the platform
+                if (Math.random() > 0.5) {
+                    const obsW = width * 0.5;
+                    const obsH = 1;
+                    const obsL = 1;
+                    const obsX = nextX + (Math.random() - 0.5) * (width - obsW);
+                    const obsY = nextY + 0.5; // On top of platform
+                    const obsZ = nextZ + (Math.random() - 0.5) * (length / 2);
+                    createPlatform(obsX, obsY, obsZ, obsW, obsL, true);
+                }
+            }
+        }
+
+        // Initialize Start Platform
+        createPlatform(0, -2, 0, 10, 50); // Big starting area
+
+        function updatePhysics() {
+            if (isGameOver) return;
+
+            // 1. Controls
+            // Forward/Back (Z axis in Three.js usually: -Z is into screen)
+            if (keys.forward) velocity.z -= ACCELERATION;
+            if (keys.backward) velocity.z += ACCELERATION;
+            
+            // Left/Right
+            if (keys.left) velocity.x -= LATERAL_SPEED * 0.2;
+            if (keys.right) velocity.x += LATERAL_SPEED * 0.2;
+
+            // Natural gravity/acceleration down the slope
+            velocity.z -= 0.002; // Constant pull forward
+            
+            // Clamp Speed
+            velocity.z = Math.max(Math.min(velocity.z, MAX_SPEED), -MAX_SPEED);
+            
+            // Gravity Y
+            velocity.y -= GRAVITY;
+
+            // 2. Collision Detection
+            onGround = false;
+            
+            // Create player bounding sphere for check
+            const playerSphere = new THREE.Sphere(player.position, PLAYER_RADIUS);
+
+            for (let platform of platforms) {
+                // Update platform bounding box to world space
+                platform.userData.box.copy(platform.geometry.boundingBox).applyMatrix4(platform.matrixWorld);
+                
+                if (platform.userData.box.intersectsSphere(playerSphere)) {
+                    
+                    if (platform.userData.isTrap) {
+                        endGame();
+                        return;
+                    }
+
+                    // Check if we are mostly above it
+                    if (player.position.y > platform.userData.box.max.y - PLAYER_RADIUS) {
+                        onGround = true;
+                        velocity.y = Math.max(0, velocity.y); // Stop falling
+                        player.position.y = platform.userData.box.max.y + PLAYER_RADIUS; // Snap to top
+                    }
+                }
+            }
+
+            // Jump
+            if (onGround && keys.jump) {
+                velocity.y = 0.3;
+            }
+
+            // Apply Velocity
+            player.position.add(velocity);
+
+            // Friction/Drag
+            velocity.x *= 0.95;
+            // velocity.z *= 0.99; // Less drag on Z for speed
+
+            // Rotate Ball
+            player.rotation.x -= velocity.z;
+            player.rotation.z -= velocity.x;
+
+            // 3. Fall check
+            if (player.position.y < -50) {
+                endGame();
+            }
+        }
+
+        function updateCamera() {
+            // Camera follows player
+            const offsetZ = 8;
+            const offsetY = 4;
+            
+            // Smooth lerp for camera
+            camera.position.x += (player.position.x - camera.position.x) * 0.1;
+            camera.position.y += ((player.position.y + offsetY) - camera.position.y) * 0.1;
+            camera.position.z = player.position.z + offsetZ;
+            
+            camera.lookAt(player.position);
+        }
+
+        function updateScore() {
+            if (!isGameOver) {
+                // Score based on distance traveled (inverted Z)
+                const currentScore = Math.floor(Math.abs(player.position.z));
+                if (currentScore > score) {
+                    score = currentScore;
+                    document.getElementById('score').innerText = score;
+                }
+            }
+        }
+
+        function endGame() {
+            if (isGameOver) return;
+            isGameOver = true;
+            document.getElementById('final-score').innerText = score;
+            document.getElementById('game-over').style.display = 'block';
+        }
+
+        window.resetGame = function() {
+            isGameOver = false;
+            score = 0;
+            document.getElementById('score').innerText = '0';
+            document.getElementById('game-over').style.display = 'none';
+            
+            // Reset player
+            player.position.set(0, 0, 0);
+            velocity.set(0, 0, 0);
+            
+            // Reset platforms
+            platforms.forEach(p => scene.remove(p));
+            platforms = [];
+            createPlatform(0, -2, 0, 10, 50); // Start platform
+        };
+
+        // --- MAIN LOOP ---
+        function animate() {
+            frameId = requestAnimationFrame(animate);
+
+            if (!isGameOver) {
+                updatePhysics();
+                generateSection();
+                updateCamera();
+                updateScore();
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        // Handle Resize
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // Start
+        animate();
+
+    </script>
+</body>
+</html>
